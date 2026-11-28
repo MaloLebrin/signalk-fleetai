@@ -38,7 +38,7 @@ const FATAL_MESSAGES: Record<string, string> = {
     'The instruments source is disabled in FleetAi. Enable it in the Instruments tab.',
 }
 
-async function readJson(response: Response): Promise<Record<string, unknown> | null> {
+export async function readJson(response: Response): Promise<Record<string, unknown> | null> {
   try {
     const parsed: unknown = await response.json()
     return typeof parsed === 'object' && parsed !== null
@@ -49,7 +49,10 @@ async function readJson(response: Response): Promise<Record<string, unknown> | n
   }
 }
 
-function retryAfterMs(response: Response, body: Record<string, unknown> | null): number | null {
+export function retryAfterMs(
+  response: Response,
+  body: Record<string, unknown> | null
+): number | null {
   const header = response.headers.get('retry-after')
   if (header !== null) {
     const seconds = Number(header)

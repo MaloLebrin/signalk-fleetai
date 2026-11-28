@@ -16,6 +16,7 @@ export function config(overrides: Partial<ResolvedConfig> = {}): ResolvedConfig 
     paths: [],
     hideSerialNumbers: false,
     inventoryEndpoint: 'http://fleetai.test/api/instruments/inventory',
+    pairingEndpoint: 'http://fleetai.test/api/instruments/pairing',
     ...overrides,
   }
 }
@@ -59,7 +60,7 @@ export function harness(options: {
     queueFilePath,
     sender: createSender({
       endpoint: resolved.endpoint,
-      token: resolved.token,
+      token: resolved.token ?? 'fai_ing_test',
       fetch: options.fetch,
     }),
     log: { debug: (m) => void logs.push(m), error: (m) => void logs.push(`ERROR ${m}`) },

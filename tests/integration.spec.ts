@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createPlugin as plugin } from '../src/plugin'
@@ -248,11 +248,154 @@ describe('integration — plugin against a fake FleetAi endpoint', () => {
     })
   })
 
-  it('refuses to start without a token and says so', () => {
+  it('refuses a malformed token and says so', () => {
     const fake = createFakeApp(SELF)
     const instance = plugin(fake.app as unknown as ServerAPI)
-    instance.start({ endpoint: 'https://fleetai.app/api/instruments/ingest' }, () => {})
-    expect(fake.errors[0]).toMatch(/No ingestion token/)
+    instance.start(
+      { endpoint: 'https://fleetai.app/api/instruments/ingest', token: 'nope' },
+      () => {}
+    )
+    expect(fake.errors[0]).toMatch(/fai_ing_/)
     expect(fake.subscriptions).toHaveLength(0)
+  })
+
+  describe('pairing by code (#1053)', () => {
+    const PAIRING_CODE =
+      /^Pairing code: ([A-HJ-KM-NP-Z2-9]{4}-[A-HJ-KM-NP-Z2-9]{4}) — enter it in FleetAi/
+    const stateFileOf = (fake: ReturnType<typeof createFakeApp>) =>
+      readFileSync(join(fake.dataDir, 'fleetai-pairing.json'), 'utf8')
+
+    it('without a token: asks for a code, shows it, saves the token once approved and starts sending — no restart', async () => {
+      const fleetai = await startFakeFleetAi(undefined, { pairingInterval: 1 })
+      cleanups.push(fleetai.close)
+      const fake = createFakeApp(SELF)
+      const instance = plugin(fake.app as unknown as ServerAPI)
+      const rawConfig = { endpoint: fleetai.url, periodSeconds: 60, hideSerialNumbers: true }
+      instance.start(rawConfig, () => {})
+      cleanups.push(() => void instance.stop())
+      await new Promise((resolve) => setTimeout(resolve, 100))
+
+      // The creation request: declared fields, no Authorization, version from package.json.
+      expect(fleetai.pairingRequests).toHaveLength(1)
+      const creation = fleetai.pairingRequests[0]!
+      expect(creation.path).toBe('/api/instruments/pairing')
+      expect(creation.authorization).toBeNull()
+      expect(creation.userAgent).toMatch(/^signalk-fleetai\/\d+\.\d+\.\d+/)
+      expect(creation.body).toEqual({
+        deviceLabel: expect.any(String),
+        hardwareKind: expect.stringMatching(/^[a-z0-9][a-z0-9_-]*$/),
+        pluginVersion: expect.stringMatching(/^\d+\.\d+\.\d+/),
+      })
+      expect(fake.subscriptions).toHaveLength(0)
+      expect(fleetai.received).toHaveLength(0)
+
+      // The code is shown in the status and in the state file; the device code is in neither.
+      const [, userCode] = fake.statuses.at(-1)!.match(PAIRING_CODE) ?? []
+      expect(userCode).toBe(fleetai.issuedUserCodes()[0])
+      const pairingState = JSON.parse(stateFileOf(fake))
+      expect(pairingState).toMatchObject({ step: 'pairing', userCode, pairedAt: null })
+      expect(stateFileOf(fake)).not.toContain('fai_pair_')
+
+      // Pending until the admin enters the code in FleetAi; then the next poll delivers the token.
+      await new Promise((resolve) => setTimeout(resolve, 1_100))
+      expect(
+        fleetai.pairingRequests.filter((r) => r.path.endsWith('/poll')).length
+      ).toBeGreaterThan(0)
+      expect(fake.subscriptions).toHaveLength(0)
+      const token = fleetai.approve(userCode!)
+      await new Promise((resolve) => setTimeout(resolve, 1_100))
+
+      expect(fake.pluginOptions.configuration).toEqual({ ...rawConfig, token })
+      expect(fake.subscriptions.map((s) => s.command.context)).toEqual([
+        'vessels.self',
+        'vessels.*',
+      ])
+      expect(fake.statuses.at(-1)).toBe('Collecting readings')
+      expect(JSON.parse(stateFileOf(fake))).toMatchObject({
+        step: 'paired',
+        userCode: null,
+        pairedAt: expect.any(String),
+      })
+
+      // The readings now go out with the token FleetAi delivered (stop flushes, the next start drains).
+      fake.emit(selfDelta('navigation.speedOverGround', 3.25, SELF))
+      await instance.stop()
+      instance.start(fake.pluginOptions.configuration, () => {})
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(fleetai.received).toHaveLength(1)
+      expect(fleetai.received[0]!.authorization).toBe(`Bearer ${token}`)
+      // A configured token means no pairing at all on that start.
+      expect(fleetai.pairingRequests.filter((r) => !r.path.endsWith('/poll'))).toHaveLength(1)
+
+      // No secret anywhere the server or the local page can read.
+      const deviceCode = fleetai.pairingRequests.find((r) => r.path.endsWith('/poll'))!.body
+        .deviceCode as string
+      expect(deviceCode).toMatch(/^fai_pair_/)
+      const visible = JSON.stringify({
+        statuses: fake.statuses,
+        errors: fake.errors,
+        logs: fake.logs,
+        state: stateFileOf(fake),
+      })
+      expect(visible).not.toContain(deviceCode)
+      expect(visible).not.toContain(token)
+      expect(visible).not.toContain('fai_ing_')
+      expect(visible).not.toContain('fai_pair_')
+    })
+
+    it('an expired code is replaced by a new one, and a stop ends the polling', async () => {
+      const fleetai = await startFakeFleetAi(undefined, { pairingInterval: 1 })
+      cleanups.push(fleetai.close)
+      const fake = createFakeApp(SELF)
+      const instance = plugin(fake.app as unknown as ServerAPI)
+      instance.start({ endpoint: fleetai.url }, () => {})
+      cleanups.push(() => void instance.stop())
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const first = fleetai.issuedUserCodes()[0]!
+      // Server-side TTL elapsed (the plugin's 30 s "early expiry" guard looks at its own clock: back-off).
+      fleetai.expire(first)
+      await new Promise((resolve) => setTimeout(resolve, 1_100))
+      expect(fleetai.pairingRequests.filter((r) => r.path.endsWith('/poll'))).toHaveLength(1)
+      expect(fake.statuses.at(-1)).toBe('Pairing code expired — requesting a new one')
+      expect(JSON.parse(stateFileOf(fake))).toMatchObject({ step: 'error', userCode: null })
+
+      await instance.stop()
+      const requests = fleetai.pairingRequests.length
+      await new Promise((resolve) => setTimeout(resolve, 1_200))
+      expect(fleetai.pairingRequests).toHaveLength(requests)
+    })
+
+    it('a token in the configuration disables pairing and marks the state file paired', async () => {
+      const fleetai = await startFakeFleetAi()
+      cleanups.push(fleetai.close)
+      const fake = createFakeApp(SELF)
+      const instance = plugin(fake.app as unknown as ServerAPI)
+      instance.start({ endpoint: fleetai.url, token: 'fai_ing_manual' }, () => {})
+      cleanups.push(() => void instance.stop())
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(fleetai.pairingRequests).toHaveLength(0)
+      expect(fake.subscriptions).toHaveLength(2)
+      expect(JSON.parse(stateFileOf(fake))).toMatchObject({ step: 'paired', userCode: null })
+      expect(stateFileOf(fake)).not.toContain('fai_ing_manual')
+    })
+
+    it('when the configuration cannot be saved, the run still sends with the token in memory', async () => {
+      const fleetai = await startFakeFleetAi(undefined, { pairingInterval: 1 })
+      cleanups.push(fleetai.close)
+      const fake = createFakeApp(SELF)
+      fake.failSaves(new Error('EACCES: read-only plugin-config-data'))
+      const instance = plugin(fake.app as unknown as ServerAPI)
+      instance.start({ endpoint: fleetai.url }, () => {})
+      cleanups.push(() => void instance.stop())
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const token = fleetai.approve(fleetai.issuedUserCodes()[0]!)
+      await new Promise((resolve) => setTimeout(resolve, 1_100))
+
+      expect(fake.pluginOptions.configuration).toEqual({})
+      expect(fake.subscriptions).toHaveLength(2)
+      const saveError = fake.logs.find((l) => /could not save the token/.test(l))
+      expect(saveError).toMatch(/EACCES/)
+      expect(saveError).not.toContain(token)
+    })
   })
 })

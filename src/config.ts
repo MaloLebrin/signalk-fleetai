@@ -14,12 +14,22 @@ export function inventoryEndpointFor(endpoint: string): string {
   return url.toString()
 }
 
+/**
+ * The pairing routes live next to the ingestion route too: `…/instruments/ingest`
+ * → `…/instruments/pairing` and `…/instruments/pairing/poll`.
+ */
+export function pairingEndpointFor(endpoint: string): string {
+  const url = new URL(endpoint)
+  url.pathname = url.pathname.replace(/\/ingest\/?$/, '').replace(/\/$/, '') + '/pairing'
+  return url.toString()
+}
+
 export const TOKEN_PREFIX = 'fai_ing_'
 
 /** JSON schema rendered by the Signal K admin UI (Plugin Config → FleetAi). */
 export const CONFIG_SCHEMA = {
   type: 'object',
-  required: ['endpoint', 'token'],
+  required: ['endpoint'],
   properties: {
     endpoint: {
       type: 'string',
@@ -30,9 +40,9 @@ export const CONFIG_SCHEMA = {
     },
     token: {
       type: 'string',
-      title: 'Ingestion token',
+      title: 'Ingestion token (optional)',
       description:
-        'Generated once per boat in FleetAi (starts with fai_ing_). Regenerating it in FleetAi revokes this one.',
+        'Leave empty to pair by code: the plugin status shows a code such as ABCD-1234 to enter in FleetAi (boat → Instruments → Signal K plugin), and the token is written here automatically. Or paste a token generated in FleetAi (starts with fai_ing_); regenerating it in FleetAi revokes this one.',
     },
     periodSeconds: {
       type: 'integer',
@@ -84,14 +94,10 @@ export function resolveConfig(raw: unknown): ConfigResult {
     return { ok: false, error: `Endpoint must be http(s): ${endpoint}` }
   }
 
-  const token = typeof input.token === 'string' ? input.token.trim() : ''
-  if (token === '')
-    return {
-      ok: false,
-      error:
-        'No ingestion token configured. Generate one in FleetAi (Instruments tab → Signal K plugin) and paste it here.',
-    }
-  if (!token.startsWith(TOKEN_PREFIX))
+  // No token: the plugin pairs by code and writes the token itself (#1053).
+  const trimmed = typeof input.token === 'string' ? input.token.trim() : ''
+  const token = trimmed === '' ? null : trimmed
+  if (token !== null && !token.startsWith(TOKEN_PREFIX))
     return { ok: false, error: `The token must start with ${TOKEN_PREFIX}.` }
 
   let periodSeconds = DEFAULT_PERIOD_SECONDS
@@ -115,6 +121,7 @@ export function resolveConfig(raw: unknown): ConfigResult {
       paths,
       hideSerialNumbers: input.hideSerialNumbers === true,
       inventoryEndpoint: inventoryEndpointFor(url.toString()),
+      pairingEndpoint: pairingEndpointFor(url.toString()),
     },
   }
 }

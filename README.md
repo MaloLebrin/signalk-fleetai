@@ -10,9 +10,11 @@ Requires Signal K server 2.x and Node.js 18 or newer.
 
 ### From the Signal K Appstore
 
-1. In FleetAi, open the boat → **Instruments** tab → **Signal K plugin** card → **Generate a token**. The token (`fai_ing_…`) is shown once.
-2. In the Signal K admin UI: **Appstore** → search `signalk-fleetai` → **Install**, then restart the server.
-3. **Server → Plugin Config → FleetAi**: paste the token, keep the default endpoint (or paste the one shown in FleetAi for a self-hosted instance), enable the plugin, **Submit**.
+1. In the Signal K admin UI: **Appstore** → search `signalk-fleetai` → **Install**, then restart the server.
+2. **Server → Plugin Config → FleetAi**: keep the default endpoint (or paste the one shown in FleetAi for a self-hosted instance), leave the token empty, enable the plugin, **Submit**.
+3. The plugin status shows a code such as **`Pairing code: ABCD-1234`**. In FleetAi, open the boat → **Instruments** tab → **Signal K plugin** card → **Pair a device** and enter it. The plugin receives its token, saves it in its configuration and starts sending — no restart needed. See [Pairing by code](#pairing-by-code).
+
+Prefer to copy a token by hand? In FleetAi, **Generate a token** on the same card (shown once, `fai_ing_…`) and paste it in the plugin configuration: a configured token disables the pairing mode.
 
 Within two periods (2 minutes by default) the Instruments tab shows the first values.
 
@@ -43,13 +45,47 @@ Stored by the server in `plugin-config-data/signalk-fleetai.json`:
 }
 ```
 
-| Setting             | Default                                      | Meaning                                                                                                                                                                        |
-| ------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `endpoint`          | `https://fleetai.app/api/instruments/ingest` | FleetAi ingestion URL. Self-hosted instances show theirs in the Signal K plugin card.                                                                                          |
-| `token`             | —                                            | Ingestion token generated in FleetAi, one per boat. Regenerating or revoking it in FleetAi stops this plugin with an explicit error.                                           |
-| `periodSeconds`     | `60` (min `10`, max `3600`)                  | Aggregation window and send period. Paths the FleetAi catalog samples more slowly keep their slower cadence (engine hours every 5 min, tank capacity hourly, AIS every 5 min). |
-| `hideSerialNumbers` | `false`                                      | Device inventory only: replace NMEA 2000 serial numbers by a short hash (`h:7f3a9c21`) so they never leave the boat in clear. See [Device inventory](#device-inventory).       |
-| `paths`             | `[]`                                         | Extra numeric Signal K paths or wildcards (`electrical.ac.*.voltage`) sent on top of the catalog. A path FleetAi refuses (`422 path_not_allowed`) is dropped for the session.  |
+| Setting             | Default                                      | Meaning                                                                                                                                                                                                                  |
+| ------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `endpoint`          | `https://fleetai.app/api/instruments/ingest` | FleetAi ingestion URL. Self-hosted instances show theirs in the Signal K plugin card.                                                                                                                                    |
+| `token`             | — (optional)                                 | Ingestion token, one per boat. **Empty: the plugin pairs by code and writes the token here itself.** Or paste one generated in FleetAi. Regenerating or revoking it in FleetAi stops this plugin with an explicit error. |
+| `periodSeconds`     | `60` (min `10`, max `3600`)                  | Aggregation window and send period. Paths the FleetAi catalog samples more slowly keep their slower cadence (engine hours every 5 min, tank capacity hourly, AIS every 5 min).                                           |
+| `hideSerialNumbers` | `false`                                      | Device inventory only: replace NMEA 2000 serial numbers by a short hash (`h:7f3a9c21`) so they never leave the boat in clear. See [Device inventory](#device-inventory).                                                 |
+| `paths`             | `[]`                                         | Extra numeric Signal K paths or wildcards (`electrical.ac.*.voltage`) sent on top of the catalog. A path FleetAi refuses (`422 path_not_allowed`) is dropped for the session.                                            |
+
+## Pairing by code
+
+Available from **plugin version 0.2.0** (FleetAi: pairing API of #1034). Without a `token` in its configuration, the plugin obtains one from FleetAi without anything being copied by hand — the flow of a device code (RFC 8628):
+
+1. `POST <endpoint>/pairing` — `https://fleetai.app/api/instruments/pairing` for the default endpoint (`/ingest` is replaced by `/pairing`) — with `{ deviceLabel, hardwareKind, pluginVersion }`: the server's hostname, `raspberry_pi` when `/proc/device-tree/model` says so (else the platform, `linux`…), and the version of this package. No authentication. FleetAi answers `201 { deviceCode, userCode, expiresIn, interval }`.
+2. The **user code** (`ABCD-1234`, no `0/O/1/I/L`) is shown in the plugin status: `Pairing code: ABCD-1234 — enter it in FleetAi (boat → Instruments → Signal K plugin)`. It is valid for `expiresIn` seconds (10 min).
+3. The plugin polls `POST <endpoint>/pairing/poll` `{ deviceCode }` every `interval` seconds (5 s) — never faster, and following a new `interval` if a `pending` answer carries one.
+4. Once an admin has entered the code in FleetAi, the next poll answers `approved` with the token (delivered **once**). The plugin writes it into `plugin-config-data/signalk-fleetai.json` through the server (`savePluginOptions`) and switches to normal sending (readings and device inventory) in the same run.
+
+What happens when it does not go smoothly:
+
+- `expired` (nobody entered the code in 10 minutes): a new code is requested at once and shown. A code that dies within 30 s of being issued is retried with a back-off instead (never a tight loop).
+- Network failure, timeout, `5xx`, `429`: exponential back-off from 5 s, **capped at 5 minutes**, `Retry-After` honoured. The current code is kept while it is valid (status `Pairing code: … — waiting for network (…)`).
+- `404`, `422` or any other refusal (a FleetAi older than #1034, a payload it rejects): the error is shown in the plugin status and the request is retried every 5 minutes, so an upgraded FleetAi is picked up without touching the box.
+- The token could not be saved (read-only configuration directory): logged, the run goes on with the token in memory, and the box pairs again after a restart.
+- A `token` present in the configuration **disables the pairing mode** entirely (fully backward compatible with a token pasted by hand or written by the install script). A malformed token (not `fai_ing_…`) is still an explicit error.
+
+**State file** `fleetai-pairing.json`, in the plugin's data directory (`<signalk data dir>/plugin-config-data/signalk-fleetai/`), is written for the local page of the FleetAi image and the console:
+
+```json
+{
+  "step": "pairing",
+  "userCode": "ABCD-1234",
+  "codeIssuedAt": "2026-11-28T10:00:00.000Z",
+  "codeExpiresAt": "2026-11-28T10:10:00.000Z",
+  "pairedAt": null,
+  "error": null,
+  "nextAttemptAt": null,
+  "updatedAt": "2026-11-28T10:00:00.000Z"
+}
+```
+
+`step` is `pairing` (a code is shown), `paired` (the token is saved — also written when a token is configured by hand) or `error` (`error` says why, `nextAttemptAt` when the next attempt is). The file **never** contains `deviceCode` nor the token, and neither does the Signal K log or the plugin status: only the user code, which is meant to be read.
 
 ## What is sent
 
@@ -126,6 +162,8 @@ Example body:
 
 Plugin status (Server → Plugin Config, and the Dashboard):
 
+- `Requesting a pairing code from FleetAi` / `Pairing code: ABCD-1234 — enter it in FleetAi (…)` / `Paired with FleetAi — starting to send readings`
+- `Waiting for network to request a pairing code (…)` / `Pairing refused by FleetAi (…)` (error)
 - `Collecting readings` / `Sending first batch (N queued)`
 - `Last batch accepted 2 min ago`
 - `Waiting for network (N batches queued) — <last error>`
@@ -135,7 +173,7 @@ Plugin status (Server → Plugin Config, and the Dashboard):
 
 ```bash
 npm install
-npm test          # Vitest: aggregation, 500-sample batches, idempotent replay, every HTTP code, queue persistence, device inventory (build, hashing, hide, rate limit, disappearance, FleetAi fixture contract), integration against a fake endpoint
+npm test          # Vitest: aggregation, 500-sample batches, idempotent replay, every HTTP code, queue persistence, device inventory (build, hashing, hide, rate limit, disappearance, FleetAi fixture contract), pairing by code (pending → approved, expired, back-off, no secret in logs, FleetAi fixture contract), integration against a fake endpoint
 npm run lint      # ESLint + Prettier
 npm run typecheck
 npm run build     # dist/ (CommonJS, Node ≥ 18)
@@ -145,7 +183,7 @@ To try it on a real server, link the package into a Signal K configuration direc
 
 ```bash
 npm run build && npm pack
-cd ~/.signalk && npm install /path/to/signalk-fleetai-0.1.0.tgz
+cd ~/.signalk && npm install /path/to/signalk-fleetai-0.2.0.tgz
 ```
 
 ### Releasing

@@ -18,6 +18,12 @@ export function createFakeApp(
   }> = []
   let unsubscribed = 0
   const listeners = new Map<string, Set<(message: unknown) => void>>()
+  /** What `savePluginOptions` wrote, like `plugin-config-data/signalk-fleetai.json`. */
+  const pluginOptions: { enabled: boolean; configuration: Record<string, unknown> } = {
+    enabled: true,
+    configuration: {},
+  }
+  let saveError: Error | null = null
 
   const debug = Object.assign((message: string) => void logs.push(message), { enabled: true })
 
@@ -30,6 +36,12 @@ export function createFakeApp(
     debug,
     error: (message: string) => void logs.push(`ERROR ${message}`),
     getPath: (path: string) => (path === 'sources' ? sources : undefined),
+    readPluginOptions: () => pluginOptions,
+    savePluginOptions(configuration: object, cb: (err: Error | null) => void) {
+      if (saveError !== null) return void cb(saveError)
+      pluginOptions.configuration = { ...(configuration as Record<string, unknown>) }
+      cb(null)
+    },
     on(event: string, listener: (message: unknown) => void) {
       if (!listeners.has(event)) listeners.set(event, new Set())
       listeners.get(event)!.add(listener)
@@ -78,6 +90,10 @@ export function createFakeApp(
     emitPgn,
     pgnListenerCount: () => listeners.get('N2KAnalyzerOut')?.size ?? 0,
     dataDir,
+    pluginOptions,
+    failSaves: (error: Error | null) => {
+      saveError = error
+    },
     statuses,
     errors,
     logs,

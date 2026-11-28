@@ -20,7 +20,8 @@ export interface BatchPayload {
 /** Plugin configuration, as stored in `plugin-config-data/signalk-fleetai.json`. */
 export interface PluginConfig {
   endpoint: string
-  token: string
+  /** Absent or empty until the plugin pairs by code (#1053). */
+  token?: string
   periodSeconds: number
   paths?: string[]
   hideSerialNumbers?: boolean
@@ -28,7 +29,8 @@ export interface PluginConfig {
 
 export interface ResolvedConfig {
   endpoint: string
-  token: string
+  /** `null` → pairing mode: the plugin obtains the token from FleetAi and saves it. */
+  token: string | null
   periodSeconds: number
   /** Extra exact paths or Signal K wildcards (`electrical.ac.*.voltage`) accepted on top of the catalog. */
   paths: string[]
@@ -36,6 +38,8 @@ export interface ResolvedConfig {
   hideSerialNumbers: boolean
   /** `POST` target of the device inventory, derived from `endpoint`. */
   inventoryEndpoint: string
+  /** `POST` target of the pairing API (`…/pairing`, polled at `…/pairing/poll`), derived from `endpoint`. */
+  pairingEndpoint: string
 }
 
 /** Minimal Signal K delta shape the plugin reads. */
