@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -131,6 +131,7 @@ describe('pairing flow (#1053)', () => {
     expect(h.paired).toEqual([TOKEN])
     expect(h.flow.state().step).toBe('done')
     expect(h.statuses.at(-1)).toMatch(/^Paired with FleetAi/)
+    expect(h.logs.filter((l) => /pairing approved/.test(l))).toHaveLength(1)
     expect(h.state()).toMatchObject({
       step: 'paired',
       userCode: null,
@@ -270,7 +271,13 @@ describe('pairing flow (#1053)', () => {
     expect(h.statuses.at(-1)).toMatch(
       /^Pairing code: ABCD-2345 — .*waiting for network \(fetch failed\)/
     )
-    expect(h.state()).toMatchObject({ step: 'pairing', userCode: 'ABCD-2345' })
+    // The local page can show both the code and why it is not being checked right now.
+    expect(h.state()).toMatchObject({
+      step: 'pairing',
+      userCode: 'ABCD-2345',
+      error: 'fetch failed',
+      nextAttemptAt: '2026-11-28T10:00:10.000Z',
+    })
     await vi.advanceTimersByTimeAsync(5_000) // poll 2 fails → retry in 10 s
     expect(polls(h)).toBe(2)
     await vi.advanceTimersByTimeAsync(9_999)
@@ -280,6 +287,78 @@ describe('pairing flow (#1053)', () => {
     await vi.advanceTimersByTimeAsync(5_000)
     expect(h.paired).toEqual([TOKEN])
     expect(creates(h)).toBe(1)
+  })
+
+  it('a poll retry never comes before the interval, even with a short back-off or Retry-After: 0', async () => {
+    const rateLimited = (retryAfterMs: number | null): PollOutcome => ({
+      kind: 'retry',
+      status: 429,
+      retryAfterMs,
+      message: 'HTTP 429 rate_limited',
+    })
+    const h = harness(
+      [created({ interval: 12 })],
+      [rateLimited(0), network(), pending(), approved()]
+    )
+    h.flow.start()
+    await vi.advanceTimersByTimeAsync(12_000) // poll 1 → 429 Retry-After: 0
+    expect(polls(h)).toBe(1)
+    await vi.advanceTimersByTimeAsync(11_999) // neither 0 ms nor the 5 s back-off: the 12 s interval
+    expect(polls(h)).toBe(1)
+    await vi.advanceTimersByTimeAsync(1) // poll 2 → network failure (back-off 10 s < 12 s)
+    expect(polls(h)).toBe(2)
+    await vi.advanceTimersByTimeAsync(11_999)
+    expect(polls(h)).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(polls(h)).toBe(3)
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(h.paired).toEqual([TOKEN])
+  })
+
+  it('Retry-After is honoured within the back-off bounds (never under 5 s, never over the cap)', async () => {
+    const h = harness(
+      [
+        { kind: 'retry', status: 429, retryAfterMs: 0, message: 'HTTP 429' },
+        { kind: 'retry', status: 429, retryAfterMs: 3_600_000, message: 'HTTP 429' },
+        created(),
+      ],
+      [pending()],
+      { maxBackoffMs: 60_000 }
+    )
+    h.flow.start()
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(creates(h)).toBe(1) // Retry-After: 0 did not loop
+    await vi.advanceTimersByTimeAsync(1)
+    expect(creates(h)).toBe(2)
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(creates(h)).toBe(2) // an hour-long Retry-After is capped at 60 s here
+    await vi.advanceTimersByTimeAsync(1)
+    expect(creates(h)).toBe(3)
+  })
+
+  it('an unreadable poll answer drops the code and asks for a new one after a short back-off', async () => {
+    const h = harness(
+      [created({ userCode: 'AAAA-2222' }), created({ userCode: 'BBBB-3333' })],
+      [
+        {
+          kind: 'refused',
+          status: 200,
+          error: 'malformed_answer',
+          message: 'HTTP 200 malformed_answer',
+        },
+        pending(),
+      ]
+    )
+    h.flow.start()
+    await vi.advanceTimersByTimeAsync(5_000) // poll → refused
+    expect(h.state()).toMatchObject({ step: 'error', userCode: null })
+    expect(h.statuses.at(-1)).toMatch(/^Pairing answer not understood/)
+    expect(h.errors).toEqual([]) // not the "FleetAi too old" error: a new code is coming
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(creates(h)).toBe(1)
+    await vi.advanceTimersByTimeAsync(1) // 5 s, not 5 min
+    expect(creates(h)).toBe(2)
+    expect(h.statuses.at(-1)).toMatch(/Pairing code: BBBB-3333/)
   })
 
   it('429 waits for Retry-After', async () => {
@@ -317,30 +396,82 @@ describe('pairing flow (#1053)', () => {
     expect(h.statuses.at(-1)).toMatch(/Pairing code/)
   })
 
-  it('stop() ends the polling and ignores a late answer', async () => {
+  function inFlightHarness(answer: PollOutcome) {
     let release: (() => void) | null = null
+    const polls: number[] = []
     const client: PairingClient = {
       create: async () => created(),
       poll: () =>
         new Promise((resolve) => {
-          release = () => resolve(approved())
+          polls.push(Date.now())
+          release = () => resolve(answer)
         }),
     }
     const paired: string[] = []
+    const statuses: string[] = []
     const dir = mkdtempSync(join(tmpdir(), 'fleetai-pairing-'))
+    const stateFilePath = join(dir, PAIRING_STATE_FILE)
     const flow = createPairingFlow({
       client,
       request: REQUEST,
-      stateFile: createPairingStateFile(join(dir, PAIRING_STATE_FILE), () => {}),
+      stateFile: createPairingStateFile(stateFilePath, () => {}),
       log: { debug: () => {}, error: () => {} },
-      status: { setStatus: () => {}, setError: () => {} },
+      status: { setStatus: (m) => void statuses.push(m), setError: () => {} },
       onPaired: (token) => void paired.push(token),
     })
-    flow.start()
+    return { flow, release: () => release!(), polls, paired, statuses, stateFilePath }
+  }
+
+  it('stop() ends the polling: a late pending answer schedules nothing', async () => {
+    const h = inFlightHarness(pending())
+    h.flow.start()
     await vi.advanceTimersByTimeAsync(5_000) // poll in flight
-    flow.stop()
-    release!()
+    h.flow.stop()
+    h.release()
     await vi.advanceTimersByTimeAsync(60_000)
-    expect(paired).toEqual([])
+    expect(h.polls).toHaveLength(1)
+    expect(h.paired).toEqual([])
+  })
+
+  it('an approval that lands after stop() still hands the token over (FleetAi delivers it once)', async () => {
+    const h = inFlightHarness(approved())
+    h.flow.start()
+    await vi.advanceTimersByTimeAsync(5_000) // poll in flight
+    h.flow.stop()
+    const statusesBefore = h.statuses.length
+    h.release()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.paired).toEqual([TOKEN])
+    expect(h.statuses).toHaveLength(statusesBefore) // a stopped plugin does not change its status
+    expect(JSON.parse(readFileSync(h.stateFilePath, 'utf8'))).toMatchObject({ step: 'paired' })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(h.polls).toHaveLength(1)
+  })
+})
+
+describe('pairing state file', () => {
+  it('ignores a file that is not ours and reads back what it wrote', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fleetai-pairing-'))
+    const path = join(dir, PAIRING_STATE_FILE)
+    const file = createPairingStateFile(path, () => {})
+    expect(file.read()).toBeNull()
+    writeFileSync(path, '{"step":"hacked","pairedAt":42}')
+    expect(file.read()).toBeNull()
+    writeFileSync(path, 'not json')
+    expect(file.read()).toBeNull()
+    writeFileSync(path, '{"step":"paired","pairedAt":42,"userCode":null}')
+    expect(file.read()).toMatchObject({ step: 'paired', pairedAt: null, userCode: null })
+    const state: PairingState = {
+      step: 'pairing',
+      userCode: 'ABCD-2345',
+      codeIssuedAt: '2026-11-28T10:00:00.000Z',
+      codeExpiresAt: '2026-11-28T10:10:00.000Z',
+      pairedAt: null,
+      error: null,
+      nextAttemptAt: null,
+      updatedAt: '2026-11-28T10:00:00.000Z',
+    }
+    file.write(state)
+    expect(file.read()).toEqual(state)
   })
 })

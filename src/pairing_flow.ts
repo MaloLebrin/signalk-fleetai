@@ -32,7 +32,11 @@ export interface PairingFlowOptions {
   stateFile: PairingStateFile
   log: RuntimeLogger
   status: RuntimeStatus
-  /** Receives the token exactly once; the flow is over when it resolves. */
+  /**
+   * Receives the token exactly once; the flow is over when it resolves. Also
+   * called when `stop()` came while the approving poll was in flight: FleetAi
+   * has already consumed the pairing, so the token would otherwise be lost.
+   */
   onPaired: (token: string) => Promise<void> | void
   now?: () => number
   initialBackoffMs?: number
@@ -79,8 +83,8 @@ export function createPairingFlow(options: PairingFlowOptions) {
       codeIssuedAt: current === 'paired' ? null : iso(codeIssuedAtMs),
       codeExpiresAt: current === 'paired' ? null : iso(codeExpiresAtMs),
       pairedAt: iso(pairedAtMs),
-      error: current === 'error' ? lastError : null,
-      nextAttemptAt: current === 'error' ? iso(nextAttemptAtMs) : null,
+      error: current === 'paired' ? null : lastError,
+      nextAttemptAt: current === 'paired' ? null : iso(nextAttemptAtMs),
       updatedAt: iso(now()) as string,
     }
     stateFile.write(state)
@@ -93,18 +97,27 @@ export function createPairingFlow(options: PairingFlowOptions) {
     timer = setTimeout(() => {
       timer = null
       nextAttemptAtMs = null
-      void action().catch((error) => {
-        log.error(`pairing step failed: ${String(error)}`)
+      void action().catch((error: unknown) => {
+        // Only the message: nothing downstream of the token must be stringified whole.
+        log.error(`pairing step failed: ${errorText(error)}`)
         if (!stopped) schedule(step === 'pairing' && deviceCode !== null ? poll : create, backoff())
       })
     }, delayMs)
   }
 
-  /** Current back-off delay, then doubles it (capped). */
+  /**
+   * Current back-off delay, then doubles it (capped). A `Retry-After` is
+   * honoured within the same bounds: never under the initial back-off (a
+   * `Retry-After: 0` is not a licence to loop), never over the cap.
+   */
   function backoff(retryAfterMs: number | null = null): number {
-    const delay = retryAfterMs ?? backoffMs
+    const delay = Math.min(maxBackoffMs, Math.max(initialBackoffMs, retryAfterMs ?? backoffMs))
     backoffMs = Math.min(backoffMs * 2, maxBackoffMs)
     return delay
+  }
+
+  function errorText(error: unknown): string {
+    return error instanceof Error ? error.message : 'unknown error'
   }
 
   function codeStillValid(): boolean {
@@ -113,8 +126,23 @@ export function createPairingFlow(options: PairingFlowOptions) {
 
   function handleFailure(failure: PairingFailure, during: 'create' | 'poll') {
     lastError = failure.message
+    if (failure.kind === 'refused' && during === 'poll') {
+      // FleetAi may already have consumed this code (an `approved` answer we could
+      // not read): drop it and ask for a new one soon, with a back-off against loops.
+      const delay = backoff()
+      deviceCode = null
+      userCode = null
+      step = 'error'
+      status.setStatus(`Pairing answer not understood (${failure.message}) — requesting a new code`)
+      log.error(
+        `pairing poll refused (${failure.message}); new code in ${Math.round(delay / 1000)} s`
+      )
+      schedule(create, delay)
+      persist('error')
+      return
+    }
     if (failure.kind === 'refused') {
-      // Not transient: show it, retry slowly. On a poll, the code is dropped as well.
+      // Not transient: show it, retry slowly.
       backoffMs = maxBackoffMs
       deviceCode = null
       userCode = null
@@ -123,15 +151,17 @@ export function createPairingFlow(options: PairingFlowOptions) {
         `Pairing refused by FleetAi (${failure.message}). Check the endpoint and the FleetAi version; retrying in ${Math.round(maxBackoffMs / 60_000)} min.`
       )
       log.error(
-        `pairing ${during} refused (${failure.message}); next attempt in ${maxBackoffMs / 1000} s`
+        `pairing create refused (${failure.message}); next attempt in ${maxBackoffMs / 1000} s`
       )
       schedule(create, maxBackoffMs)
       persist('error')
       return
     }
-    const delay = backoff(failure.retryAfterMs)
-    const retryInS = Math.round(delay / 1000)
+    const retryDelay = backoff(failure.retryAfterMs)
     if (during === 'poll' && codeStillValid() && userCode !== null) {
+      // Never poll faster than FleetAi asked, even when retrying.
+      const delay = Math.max(retryDelay, pollIntervalMs)
+      const retryInS = Math.round(delay / 1000)
       step = 'pairing'
       status.setStatus(`${pairingStatusText(userCode)} — waiting for network (${failure.message})`)
       log.debug(`pairing poll failed (${failure.message}), retry in ${retryInS} s`)
@@ -139,12 +169,13 @@ export function createPairingFlow(options: PairingFlowOptions) {
       persist('pairing')
       return
     }
+    const retryInS = Math.round(retryDelay / 1000)
     deviceCode = null
     userCode = null
     step = 'error'
     status.setStatus(`Waiting for network to request a pairing code (${failure.message})`)
     log.debug(`pairing ${during} failed (${failure.message}), retry in ${retryInS} s`)
-    schedule(create, delay)
+    schedule(create, retryDelay)
     persist('error')
   }
 
@@ -186,6 +217,22 @@ export function createPairingFlow(options: PairingFlowOptions) {
       return
     }
     const outcome = await client.poll(deviceCode)
+    if (outcome.kind === 'approved') {
+      // FleetAi delivers the token once and marks the pairing consumed: it must
+      // be handed over even if `stop()` came while the answer was in flight.
+      pairedAtMs = now()
+      deviceCode = null
+      userCode = null
+      step = 'done'
+      const wasStopped = stopped
+      stopped = true
+      if (!wasStopped) status.setStatus('Paired with FleetAi — starting to send readings')
+      log.debug('pairing approved, token received and handed over')
+      // Written once the token is really in the hands of the plugin (saved or in use).
+      await options.onPaired(outcome.token)
+      persist('paired')
+      return
+    }
     if (stopped) return
     switch (outcome.kind) {
       case 'pending': {
@@ -194,18 +241,6 @@ export function createPairingFlow(options: PairingFlowOptions) {
         }
         backoffMs = initialBackoffMs
         schedule(poll, pollIntervalMs)
-        return
-      }
-      case 'approved': {
-        pairedAtMs = now()
-        deviceCode = null
-        userCode = null
-        step = 'done'
-        stopped = true
-        status.setStatus('Paired with FleetAi — starting to send readings')
-        log.debug('pairing approved, token received and handed over')
-        persist('paired')
-        await options.onPaired(outcome.token)
         return
       }
       case 'expired': {

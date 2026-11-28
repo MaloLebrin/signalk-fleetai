@@ -22,10 +22,13 @@ export interface HardwareProbe {
 
 /** Printable, trimmed, at most 80 characters; `signalk-server` when nothing usable is left. */
 export function deviceLabelFrom(raw: string): string {
-  const cleaned = raw
+  let cleaned = raw
     .replace(/[\p{Cc}\p{Cf}]/gu, '')
     .trim()
     .slice(0, DEVICE_LABEL_MAX_LENGTH)
+  // FleetAi counts UTF-16 units like `.length`; just never cut an emoji in two.
+  const last = cleaned.charCodeAt(cleaned.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) cleaned = cleaned.slice(0, -1)
   return cleaned === '' ? DEFAULT_LABEL : cleaned
 }
 

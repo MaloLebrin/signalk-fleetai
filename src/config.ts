@@ -21,6 +21,9 @@ export function inventoryEndpointFor(endpoint: string): string {
 export function pairingEndpointFor(endpoint: string): string {
   const url = new URL(endpoint)
   url.pathname = url.pathname.replace(/\/ingest\/?$/, '').replace(/\/$/, '') + '/pairing'
+  // The poll URL is derived by path: a query or a fragment would end up in the middle of it.
+  url.search = ''
+  url.hash = ''
   return url.toString()
 }
 

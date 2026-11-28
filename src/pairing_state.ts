@@ -10,6 +10,7 @@ import { dirname } from 'node:path'
 export const PAIRING_STATE_FILE = 'fleetai-pairing.json'
 
 export type PairingStep = 'pairing' | 'paired' | 'error'
+const STEPS: readonly PairingStep[] = ['pairing', 'paired', 'error']
 
 export interface PairingState {
   /** `pairing`: a code is shown; `paired`: the token is saved; `error`: waiting to retry. */
@@ -36,10 +37,24 @@ export function createPairingStateFile(
   filePath: string,
   onError: (message: string) => void
 ): PairingStateFile {
+  /** A file that is not ours (hand-edited, truncated…) is ignored rather than trusted. */
   function read(): PairingState | null {
     try {
       const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf8'))
-      return typeof parsed === 'object' && parsed !== null ? (parsed as PairingState) : null
+      if (typeof parsed !== 'object' || parsed === null) return null
+      const candidate = parsed as Record<string, unknown>
+      if (!STEPS.includes(candidate.step as PairingStep)) return null
+      const text = (value: unknown) => (typeof value === 'string' ? value : null)
+      return {
+        step: candidate.step as PairingStep,
+        userCode: text(candidate.userCode),
+        codeIssuedAt: text(candidate.codeIssuedAt),
+        codeExpiresAt: text(candidate.codeExpiresAt),
+        pairedAt: text(candidate.pairedAt),
+        error: text(candidate.error),
+        nextAttemptAt: text(candidate.nextAttemptAt),
+        updatedAt: text(candidate.updatedAt) ?? '',
+      }
     } catch {
       return null
     }

@@ -46,6 +46,9 @@ describe('pairing client — request shape (#1053)', () => {
     expect(pollEndpointFor('https://fleetai.app/api/instruments/pairing/')).toBe(
       'https://fleetai.app/api/instruments/pairing/poll'
     )
+    expect(pollEndpointFor('https://proxy.example/fleetai/pairing?x=1')).toBe(
+      'https://proxy.example/fleetai/pairing/poll?x=1'
+    )
   })
 })
 
@@ -95,6 +98,26 @@ describe('pairing client — one outcome per answer', () => {
     })
     expect(await slow.poll(CREATED.deviceCode)).toMatchObject({
       kind: 'retry',
+      message: expect.stringMatching(/timeout/),
+    })
+  })
+
+  it('a server that sends the headers then stalls the body is a timeout, not a hang', async () => {
+    const stalled = createPairingClient({
+      endpoint: ENDPOINT,
+      timeoutMs: 5,
+      fetch: async (_url, init) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init.signal?.addEventListener('abort', () => controller.error(new Error('aborted')))
+          },
+        })
+        return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+    })
+    expect(await stalled.poll(CREATED.deviceCode)).toMatchObject({
+      kind: 'retry',
+      status: 200,
       message: expect.stringMatching(/timeout/),
     })
   })

@@ -62,12 +62,15 @@ Available from **plugin version 0.2.0** (FleetAi: pairing API of #1034). Without
 3. The plugin polls `POST <endpoint>/pairing/poll` `{ deviceCode }` every `interval` seconds (5 s) — never faster, and following a new `interval` if a `pending` answer carries one.
 4. Once an admin has entered the code in FleetAi, the next poll answers `approved` with the token (delivered **once**). The plugin writes it into `plugin-config-data/signalk-fleetai.json` through the server (`savePluginOptions`) and switches to normal sending (readings and device inventory) in the same run.
 
+> **Reload the Plugin Config page after pairing.** A form opened before the pairing still shows an empty token field; submitting it (to change the period, say) would save that empty field over the paired token and the plugin would pair again on its next start. The plugin logs an explicit error when that happens.
+
 What happens when it does not go smoothly:
 
 - `expired` (nobody entered the code in 10 minutes): a new code is requested at once and shown. A code that dies within 30 s of being issued is retried with a back-off instead (never a tight loop).
-- Network failure, timeout, `5xx`, `429`: exponential back-off from 5 s, **capped at 5 minutes**, `Retry-After` honoured. The current code is kept while it is valid (status `Pairing code: … — waiting for network (…)`).
-- `404`, `422` or any other refusal (a FleetAi older than #1034, a payload it rejects): the error is shown in the plugin status and the request is retried every 5 minutes, so an upgraded FleetAi is picked up without touching the box.
+- Network failure, timeout, `5xx`, `429`: exponential back-off from 5 s, **capped at 5 minutes**, `Retry-After` honoured within those bounds. The current code is kept while it is valid (status `Pairing code: … — waiting for network (…)`), and a retry never polls faster than `interval`.
+- `404`, `422` or any other refusal of the **code request** (a FleetAi older than #1034, a payload it rejects): the error is shown in the plugin status and the request is retried every 5 minutes, so an upgraded FleetAi is picked up without touching the box. An unreadable answer to a **poll** drops the current code (FleetAi may have consumed it) and asks for a new one after a short back-off.
 - The token could not be saved (read-only configuration directory): logged, the run goes on with the token in memory, and the box pairs again after a restart.
+- The plugin is stopped while the approving poll is in flight: FleetAi delivers the token only once, so it is still saved in the configuration; nothing else starts until the next enable.
 - A `token` present in the configuration **disables the pairing mode** entirely (fully backward compatible with a token pasted by hand or written by the install script). A malformed token (not `fai_ing_…`) is still an explicit error.
 
 **State file** `fleetai-pairing.json`, in the plugin's data directory (`<signalk data dir>/plugin-config-data/signalk-fleetai/`), is written for the local page of the FleetAi image and the console:
@@ -85,7 +88,7 @@ What happens when it does not go smoothly:
 }
 ```
 
-`step` is `pairing` (a code is shown), `paired` (the token is saved — also written when a token is configured by hand) or `error` (`error` says why, `nextAttemptAt` when the next attempt is). The file **never** contains `deviceCode` nor the token, and neither does the Signal K log or the plugin status: only the user code, which is meant to be read.
+`step` is `pairing` (a code is shown), `paired` (the token is saved — also written when a token is configured by hand) or `error` (no code at the moment). While not paired, `error` says what last went wrong (also when the code is valid but polling fails on the network) and `nextAttemptAt` when FleetAi is asked again. The file **never** contains `deviceCode` nor the token, and neither does the Signal K log or the plugin status: only the user code, which is meant to be read.
 
 ## What is sent
 

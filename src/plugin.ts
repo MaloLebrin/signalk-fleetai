@@ -110,6 +110,13 @@ export function createPlugin(app: ServerAPI): Plugin {
   function startPairing(rawConfig: object, config: ResolvedConfig) {
     const startedIn = generation
     const stateFile = pairingStateFile()
+    const previous = stateFile.read()
+    if (previous?.step === 'paired') {
+      // Typically a Plugin Config form loaded before the pairing and submitted after it.
+      app.error(
+        `a token had been saved (paired at ${previous.pairedAt ?? 'unknown time'}) but the configuration has none now — it was probably overwritten by a stale Plugin Config form; pairing again`
+      )
+    }
     const flow = createPairingFlow({
       client: createPairingClient({ endpoint: config.pairingEndpoint, userAgent }),
       request: { ...describeHardware(), pluginVersion: PACKAGE_VERSION },
@@ -117,7 +124,7 @@ export function createPlugin(app: ServerAPI): Plugin {
       log,
       status,
       onPaired: async (token) => {
-        if (generation !== startedIn) return
+        // Saved even after a stop(): FleetAi delivered it once and will not again.
         try {
           await saveToken(rawConfig, token)
           app.debug('token saved in the plugin configuration')
@@ -125,9 +132,20 @@ export function createPlugin(app: ServerAPI): Plugin {
           // The token stays in memory for this run; the box pairs again after a restart.
           app.error(`could not save the token in the plugin configuration: ${String(error)}`)
         }
-        if (generation !== startedIn) return
+        if (generation !== startedIn) {
+          app.debug('pairing approved after the plugin was stopped: token saved, nothing started')
+          return
+        }
         pairing = null
-        startSending({ ...config, token })
+        try {
+          startSending({ ...config, token })
+        } catch (error) {
+          teardown()
+          runtime = null
+          const reason = error instanceof Error ? error.message : 'unknown error'
+          app.setPluginError(`Paired, but the plugin could not start sending: ${reason}`)
+          app.error(`start after pairing failed: ${reason}`)
+        }
       },
     })
     pairing = flow

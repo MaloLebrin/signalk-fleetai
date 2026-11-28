@@ -85,6 +85,10 @@ describe('config — what the install script and the admin UI write', () => {
     expect(pairingEndpointFor('https://proxy.example/fleetai/')).toBe(
       'https://proxy.example/fleetai/pairing'
     )
+    // A query or fragment would land in the middle of the poll URL: dropped.
+    expect(pairingEndpointFor('https://proxy.example/fleetai/ingest?x=1#y')).toBe(
+      'https://proxy.example/fleetai/pairing'
+    )
     // The admin UI no longer requires the token, and says what an empty field means.
     expect(CONFIG_SCHEMA.required).toEqual(['endpoint'])
     expect(CONFIG_SCHEMA.properties.token.description).toMatch(/pair by code/)

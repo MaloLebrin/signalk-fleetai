@@ -6,6 +6,9 @@ describe('hardware — what the box declares when pairing (#1053)', () => {
     expect(deviceLabelFrom('fleetai-3f2a')).toBe('fleetai-3f2a')
     expect(deviceLabelFrom('  bateau\u0000​  ')).toBe('bateau')
     expect(deviceLabelFrom('x'.repeat(100))).toHaveLength(80)
+    // Never cut an emoji (two UTF-16 units) in two at the limit.
+    expect(deviceLabelFrom('x'.repeat(79) + '🚤')).toBe('x'.repeat(79))
+    expect(deviceLabelFrom('x'.repeat(78) + '🚤')).toBe('x'.repeat(78) + '🚤')
     expect(deviceLabelFrom('\u0001')).toBe('signalk-server')
   })
 

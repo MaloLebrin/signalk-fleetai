@@ -111,10 +111,14 @@ function createPoster(options: SenderOptions) {
       const message = controller.signal.aborted ? `timeout after ${timeoutMs} ms` : String(error)
       return { kind: 'retry', status: null, retryAfterMs: null, message }
     }
-    clearTimeout(timer)
 
+    // The body is read under the same timeout: a server that stalls after the headers is a retry too.
     const status = response.status
     const body = await readJson(response)
+    clearTimeout(timer)
+    if (controller.signal.aborted) {
+      return { kind: 'retry', status, retryAfterMs: null, message: `timeout after ${timeoutMs} ms` }
+    }
     const error = typeof body?.error === 'string' ? body.error : `http_${status}`
 
     if (successStatuses.includes(status)) return { kind: 'ok', body }

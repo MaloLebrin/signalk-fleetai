@@ -51,7 +51,9 @@ export interface PairingClientOptions {
 }
 
 export function pollEndpointFor(endpoint: string): string {
-  return endpoint.replace(/\/$/, '') + '/poll'
+  const url = new URL(endpoint)
+  url.pathname = url.pathname.replace(/\/$/, '') + '/poll'
+  return url.toString()
 }
 
 type PostResult = { kind: 'ok'; body: Record<string, unknown> | null } | PairingFailure
@@ -90,10 +92,19 @@ export function createPairingClient(options: PairingClientOptions) {
       const message = controller.signal.aborted ? `timeout after ${timeoutMs} ms` : String(error)
       return { kind: 'retry', status: null, retryAfterMs: null, message }
     }
-    clearTimeout(timer)
 
+    // The body is read under the same timeout: a server that stalls after the headers must not hang the flow.
     const status = response.status
     const body = await readJson(response)
+    clearTimeout(timer)
+    if (controller.signal.aborted) {
+      return {
+        kind: 'retry',
+        status,
+        retryAfterMs: null,
+        message: `timeout after ${timeoutMs} ms`,
+      }
+    }
     const error = typeof body?.error === 'string' ? body.error : `http_${status}`
     if (status === successStatus) return { kind: 'ok', body }
     if (status === 429 || status === 408 || status >= 500 || (status >= 300 && status < 400)) {
