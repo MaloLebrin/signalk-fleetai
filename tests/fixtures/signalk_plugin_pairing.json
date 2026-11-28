@@ -1,0 +1,10 @@
+{
+  "create": {
+    "deviceLabel": "fleetai-3f2a",
+    "hardwareKind": "raspberry_pi",
+    "pluginVersion": "0.2.0"
+  },
+  "poll": {
+    "deviceCode": "fai_pair_REPLACED-BY-THE-deviceCode-OF-THE-201-ANSWER_0123456789abcdef"
+  }
+}

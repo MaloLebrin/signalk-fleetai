@@ -18,6 +18,14 @@ export function createFakeApp(
   }> = []
   let unsubscribed = 0
   const listeners = new Map<string, Set<(message: unknown) => void>>()
+  /** What `savePluginOptions` wrote, like `plugin-config-data/signalk-fleetai.json`. */
+  const pluginOptions: { enabled: boolean; configuration: Record<string, unknown> } = {
+    enabled: true,
+    configuration: {},
+  }
+  let saveError: Error | null = null
+  let saveDelayMs = 0
+  let subscribeError: Error | null = null
 
   const debug = Object.assign((message: string) => void logs.push(message), { enabled: true })
 
@@ -30,6 +38,16 @@ export function createFakeApp(
     debug,
     error: (message: string) => void logs.push(`ERROR ${message}`),
     getPath: (path: string) => (path === 'sources' ? sources : undefined),
+    readPluginOptions: () => pluginOptions,
+    savePluginOptions(configuration: object, cb: (err: Error | null) => void) {
+      const done = () => {
+        if (saveError !== null) return void cb(saveError)
+        pluginOptions.configuration = { ...(configuration as Record<string, unknown>) }
+        cb(null)
+      }
+      if (saveDelayMs > 0) setTimeout(done, saveDelayMs)
+      else done()
+    },
     on(event: string, listener: (message: unknown) => void) {
       if (!listeners.has(event)) listeners.set(event, new Set())
       listeners.get(event)!.add(listener)
@@ -47,6 +65,7 @@ export function createFakeApp(
         _onError: (error: unknown) => void,
         callback: (delta: Delta) => void
       ) {
+        if (subscribeError !== null) throw subscribeError
         subscriptions.push({ command, callback })
         unsubscribes.push(() => {
           unsubscribed += 1
@@ -78,6 +97,17 @@ export function createFakeApp(
     emitPgn,
     pgnListenerCount: () => listeners.get('N2KAnalyzerOut')?.size ?? 0,
     dataDir,
+    pluginOptions,
+    failSaves: (error: Error | null) => {
+      saveError = error
+    },
+    /** `savePluginOptions` answers after this delay (the real server writes a file). */
+    delaySaves: (ms: number) => {
+      saveDelayMs = ms
+    },
+    failSubscribe: (error: Error | null) => {
+      subscribeError = error
+    },
     statuses,
     errors,
     logs,

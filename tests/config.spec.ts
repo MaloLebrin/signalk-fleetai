@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { CONFIG_SCHEMA, DEFAULT_ENDPOINT, inventoryEndpointFor, resolveConfig } from '../src/config'
+import {
+  CONFIG_SCHEMA,
+  DEFAULT_ENDPOINT,
+  inventoryEndpointFor,
+  pairingEndpointFor,
+  resolveConfig,
+} from '../src/config'
 
 describe('config — what the install script and the admin UI write', () => {
   it('reads the install-script file shape and applies defaults', () => {
@@ -17,6 +23,7 @@ describe('config — what the install script and the admin UI write', () => {
         paths: [],
         hideSerialNumbers: false,
         inventoryEndpoint: 'https://fleetai.app/api/instruments/inventory',
+        pairingEndpoint: 'https://fleetai.app/api/instruments/pairing',
       },
     })
     expect(resolveConfig({ token: 'fai_ing_abc' })).toMatchObject({
@@ -66,11 +73,28 @@ describe('config — what the install script and the admin UI write', () => {
     ).toMatchObject({ ok: true, config: { paths: ['steering.rudderAngle'] } })
   })
 
-  it('refuses a missing or malformed token and a bad endpoint, with a readable reason', () => {
+  it('without a token the plugin pairs by code: token null, pairing endpoint derived (#1053)', () => {
     expect(resolveConfig({})).toMatchObject({
-      ok: false,
-      error: expect.stringMatching(/No ingestion token/),
+      ok: true,
+      config: { token: null, pairingEndpoint: 'https://fleetai.app/api/instruments/pairing' },
     })
+    expect(resolveConfig({ token: '   ' })).toMatchObject({ ok: true, config: { token: null } })
+    expect(pairingEndpointFor('http://10.0.0.5:3333/api/instruments/ingest')).toBe(
+      'http://10.0.0.5:3333/api/instruments/pairing'
+    )
+    expect(pairingEndpointFor('https://proxy.example/fleetai/')).toBe(
+      'https://proxy.example/fleetai/pairing'
+    )
+    // A query or fragment would land in the middle of the poll URL: dropped.
+    expect(pairingEndpointFor('https://proxy.example/fleetai/ingest?x=1#y')).toBe(
+      'https://proxy.example/fleetai/pairing'
+    )
+    // The admin UI no longer requires the token, and says what an empty field means.
+    expect(CONFIG_SCHEMA.required).toEqual(['endpoint'])
+    expect(CONFIG_SCHEMA.properties.token.description).toMatch(/pair by code/)
+  })
+
+  it('refuses a malformed token and a bad endpoint, with a readable reason', () => {
     expect(resolveConfig({ token: 'abc' })).toMatchObject({
       ok: false,
       error: expect.stringMatching(/fai_ing_/),
@@ -81,6 +105,7 @@ describe('config — what the install script and the admin UI write', () => {
     expect(resolveConfig({ token: 'fai_ing_abc', endpoint: 'ftp://x' })).toMatchObject({
       ok: false,
     })
-    expect(resolveConfig(null)).toMatchObject({ ok: false })
+    // An empty or absent configuration is the fresh-install case: pairing mode with the defaults.
+    expect(resolveConfig(null)).toMatchObject({ ok: true, config: { token: null } })
   })
 })
